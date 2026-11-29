@@ -183,6 +183,16 @@
           </td>
         </tr>
 
+        <!-- Token refresh margin -->
+        <tr>
+          <td style="width:230px;"><label><TMPL_VAR LANG.LABEL_TOKEN_MARGIN></label></td>
+          <td>
+            <input type="number" name="token_refresh_margin_min" value="<TMPL_VAR TOKEN_REFRESH_MARGIN>"
+                   min="5" max="40" class="ui-widget ui-widget-content" style="width:80px;padding:4px;">
+            <small style="color:#888;margin-left:8px;"><TMPL_VAR LANG.TOKEN_MARGIN_HINT></small>
+          </td>
+        </tr>
+
       </table>
       <div style="margin-top:14px;">
         <button type="submit" class="ui-button ui-widget ui-corner-all"><TMPL_VAR LANG.BUTTON_SAVE></button>

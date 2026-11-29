@@ -15,11 +15,14 @@ PCONFIG=$LBPCONFIG/$PDIR
 echo "<INFO> Setting permissions for bin scripts"
 chmod 755 $PBIN/token-manager.pl
 chmod 755 $PBIN/grabber.pl
+chmod 644 $PBIN/RitualsToken.pm $PBIN/Perfumes.pm $PBIN/Levels.pm 2>/dev/null || true
 
 echo "<INFO> Setting permissions for cron scripts"
 PCRON=$LBHOMEDIR/system/cron
 chmod 755 $PCRON/cron.01min/rituals2lox 2>/dev/null || true
-chmod 755 $PCRON/cron.30min/rituals2lox 2>/dev/null || true
+chmod 755 $PCRON/cron.05min/rituals2lox 2>/dev/null || true
+# token check moved from cron.30min to cron.05min in 1.0.4
+rm -f $PCRON/cron.30min/rituals2lox 2>/dev/null || true
 
 echo "<INFO> Setting permissions for CGI scripts (authenticated)"
 chmod 755 $PHTMLAUTH/index.cgi
@@ -50,9 +53,9 @@ if [ ! -f "$PDATA/hubs_cache.json" ]; then
     chmod 644 $PDATA/hubs_cache.json
 fi
 
-# Remove stale token.json and immediately fetch fresh token with correct 60min TTL
+# Remove stale token.json and immediately fetch a fresh token
 if [ -f "$PDATA/token.json" ]; then
-    echo "<INFO> Removing old token.json to force fresh 60-min TTL token"
+    echo "<INFO> Removing old token.json to force a fresh token"
     rm -f "$PDATA/token.json"
 fi
 

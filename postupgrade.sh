@@ -22,6 +22,9 @@ if [ -f "$PDATA/token.json" ]; then chmod 600 $PDATA/token.json; fi
 echo "<INFO> Restoring script permissions"
 chmod 755 $PBIN/token-manager.pl
 chmod 755 $PBIN/grabber.pl
+PCRON=$LBHOMEDIR/system/cron
+chmod 755 $PCRON/cron.01min/rituals2lox $PCRON/cron.05min/rituals2lox 2>/dev/null || true
+rm -f $PCRON/cron.30min/rituals2lox 2>/dev/null || true
 chmod 755 $PHTMLAUTH/index.cgi
 chmod 755 $PHTMLAUTH/sendcmd.cgi
 

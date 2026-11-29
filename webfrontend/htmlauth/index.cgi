@@ -60,7 +60,14 @@ if ($action eq 'save') {
     chmod 0600, $creds_file;
     my $enable_udp  = (($cgi->param('enable_udp')  // '0') eq '1') ? 1 : 0;
     my $enable_http = (($cgi->param('enable_http') // '1') eq '1') ? 1 : 0;
-    save_json($cfg_file, { miniserver_ip => $ms_ip, miniserver_port => $ms_port, enable_udp => $enable_udp, enable_http => $enable_http });
+    # Token refresh margin in minutes (5..40, default 30): the token manager renews
+    # the token when less than this remains.
+    my $tok_margin = $cgi->param('token_refresh_margin_min') // '';
+    $tok_margin = 30 unless $tok_margin =~ /^\d+$/;
+    $tok_margin = 5  if $tok_margin < 5;
+    $tok_margin = 40 if $tok_margin > 40;
+    save_json($cfg_file, { miniserver_ip => $ms_ip, miniserver_port => $ms_port, enable_udp => $enable_udp,
+                           enable_http => $enable_http, token_refresh_margin_min => int($tok_margin) });
     LOGINF("Configuration saved.");
     $template->param( SAVE_OK => 1 );
 
@@ -144,12 +151,13 @@ my $cfg   = load_json($cfg_file);
 my $creds = load_json($creds_file);
 
 # Auto-detect Miniserver from LoxBerry system config
+# Only the IP is taken over: the port in the LoxBerry Miniserver config is the
+# Miniserver HTTP port, not the UDP port of the Virtual UDP Input.
 my $auto_ms_ip   = '';
 my $auto_ms_port = 56069;
 my %ms_list = LoxBerry::System::get_miniservers();
 if (%ms_list && $ms_list{1}) {
     $auto_ms_ip   = $ms_list{1}{IPAddress} // '';
-    $auto_ms_port = $ms_list{1}{Port}      // 56069;
 }
 
 # Plugin config overrides auto-detection
@@ -165,6 +173,7 @@ $template->param(
     MS_AUTO_IP      => $auto_ms_ip,
     ENABLE_UDP      => $cfg->{enable_udp}  // 0,
     ENABLE_HTTP     => (exists $cfg->{enable_http}) ? $cfg->{enable_http} : 1,
+    TOKEN_REFRESH_MARGIN => ($cfg->{token_refresh_margin_min} // 30),
 );
 
 # -- Hubs page params -----------------------------------------------------------

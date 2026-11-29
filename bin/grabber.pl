@@ -16,6 +16,7 @@ use FindBin qw($Bin);
 use lib $Bin;
 use Perfumes;
 use Levels;
+use RitualsToken;
 
 binmode(STDOUT, ':encoding(UTF-8)');
 
@@ -25,6 +26,10 @@ use constant {
     CONFIG_FILE => 'REPLACELBPDATADIR/config.json',
     CACHE_FILE  => 'REPLACELBPDATADIR/hubs_cache.json',
     PERFUME_FILE => 'REPLACELBPDATADIR/perfumes.json',
+    CREDS_FILE  => 'REPLACELBPDATADIR/credentials.json',
+    LOCK_FILE   => 'REPLACELBPDATADIR/token.lock',
+    ATTEMPT_FILE => 'REPLACELBPDATADIR/token.attempt',
+    TOKEN_MIN_LEFT => 120,   # s: refresh here if the token expires within 2 min
     HTTP_TIMEOUT => 15,
 };
 
@@ -34,23 +39,28 @@ LOGSTART("Rituals2Lox Grabber");
 # -- Config ---------------------------------------------------------------------
 my $cfg     = load_json(CONFIG_FILE);
 
-# Get Miniserver config from LoxBerry's own system (no manual config needed)
-# Falls back to manual config if set, then to no UDP
+# Miniserver target for the UDP push:
+#   - IP: plugin config if set, otherwise the Miniserver from the LoxBerry config.
+#   - UDP port: ONLY from the plugin config (default 56069). The port in the
+#     LoxBerry Miniserver config is the Miniserver HTTP port (usually 80) and is
+#     never used for UDP.
+# HTTP (state.cgi) needs no Miniserver address: Loxone polls LoxBerry.
 my $ms_ip   = '';
 my $ms_port = 56069;
 
 my %miniservers = LoxBerry::System::get_miniservers();
-if (%miniservers && $miniservers{1}) {
-    $ms_ip   = $miniservers{1}{IPAddress} // '';
-    $ms_port = $miniservers{1}{Port}      // 56069;
-    LOGINF("Using Miniserver from LoxBerry config: $ms_ip:$ms_port");
+if (%miniservers && $miniservers{1} && $miniservers{1}{IPAddress}) {
+    $ms_ip = $miniservers{1}{IPAddress};
+    LOGINF("Miniserver found in LoxBerry config: $ms_ip (its HTTP port is not used for UDP)");
 }
 
-# Manual override from plugin config takes precedence
 if ($cfg->{miniserver_ip}) {
     $ms_ip   = $cfg->{miniserver_ip};
-    $ms_port = $cfg->{miniserver_port} // $ms_port;
-    LOGINF("Using Miniserver from plugin config: $ms_ip:$ms_port");
+    $ms_port = $cfg->{miniserver_port} || $ms_port;
+    LOGINF("UDP target from plugin config: $ms_ip:$ms_port (overrides the LoxBerry Miniserver IP)");
+} elsif ($ms_ip) {
+    $ms_port = $cfg->{miniserver_port} || $ms_port;
+    LOGINF("UDP target: $ms_ip:$ms_port (IP from LoxBerry config, UDP port from plugin config or default)");
 }
 
 unless ($ms_ip) {
@@ -65,28 +75,60 @@ LOGINF("UDP push: " . ($enable_udp ? "enabled" : "disabled") .
 
 
 # -- Token ----------------------------------------------------------------------
-my $token = read_token();
-unless ($token) {
-    LOGWARN("No valid token  -  skipping poll. Check token-manager log for details.");
-    # Log token.json state for diagnosis
-    if (-f TOKEN_FILE) {
-        my $td = load_json(TOKEN_FILE);
-        my $left = ($td->{expires_at} // 0) - time();
-        LOGWARN("token.json exists: eva_token=" . (($td->{eva_token}//'') ? "present" : "MISSING") .
-                "  expires_at=" . ($td->{expires_at}//0) .
-                "  left=" . int($left/60) . " min");
+# Normally the token manager (cron.05min) renews the token well before it expires.
+# If the token is missing, expired or expires within TOKEN_MIN_LEFT seconds, the
+# grabber renews it itself (same code and lock file as the token manager).
+my %tok_paths = ( token_file => TOKEN_FILE, creds_file => CREDS_FILE,
+                  lock_file  => LOCK_FILE,  attempt_file => ATTEMPT_FILE );
+
+my $ts    = RitualsToken::read_state(TOKEN_FILE);
+my $token = $ts->{token};
+
+if (!$token || $ts->{left} <= TOKEN_MIN_LEFT) {
+    my $why = !$token           ? 'No token'
+            : $ts->{left} <= 0  ? 'Token expired ' . int(-$ts->{left} / 60) . ' min ago'
+            :                     'Token expires in ' . int($ts->{left}) . ' s';
+    my $r = RitualsToken::refresh( %tok_paths, min_left => TOKEN_MIN_LEFT );
+    my $verb = ($r->{action} eq 'rate_limit') ? 'refresh postponed' : 'refresh failed';
+    if ($r->{ok}) {
+        $ts    = RitualsToken::read_state(TOKEN_FILE);
+        $token = $ts->{token};
+        if ($r->{action} eq 'still_fresh') {
+            LOGINF("$why - already renewed by the token manager, $r->{msg}.");
+        } else {
+            LOGINF("$why - refreshed, $r->{msg}.");
+        }
+    } elsif ($token && $ts->{left} > 0) {
+        LOGINF("$why - $verb ($r->{msg}), old token is still valid, continuing.");
+    } elsif ($token) {
+        LOGWARN("Token expired - $verb ($r->{msg}), trying old token.");
     } else {
-        LOGWARN("token.json does not exist.");
+        LOGWARN("No token - $verb ($r->{msg}) - skipping poll. See the token-manager log.");
+        LOGEND; exit 0;
     }
-    LOGEND; exit 0;
+} else {
+    LOGINF("Token OK - valid for " . int($ts->{left} / 60) . " min (until " . localtime($ts->{expires_at}) . ").");
 }
-LOGINF("Token OK  -  proceeding with API poll.");
 
 # -- HTTP client ----------------------------------------------------------------
 my $ua = LWP::UserAgent->new( agent => 'Rituals2Lox/0.1', timeout => HTTP_TIMEOUT );
 
 # -- Fetch hub list -------------------------------------------------------------
 my $hubs_resp = $ua->get( API_BASE . '/account/hubs', Authorization => $token );
+if ($hubs_resp->code == 401) {
+    # The API rejected the token (e.g. it was invalidated early): renew once and retry.
+    # Logging the token age tells how long the API really accepts a token.
+    my $age = RitualsToken::read_state(TOKEN_FILE)->{age};
+    LOGWARN("Hub list HTTP 401 - token rejected after " . int($age / 60) . " min, requesting a new token.");
+    my $r = RitualsToken::refresh( %tok_paths, ignore_left => 1 );
+    if ($r->{ok}) {
+        LOGINF("Token refreshed after HTTP 401, $r->{msg}.");
+        $token = RitualsToken::read_state(TOKEN_FILE)->{token};
+        $hubs_resp = $ua->get( API_BASE . '/account/hubs', Authorization => $token );
+    } else {
+        LOGWARN("Token refresh after HTTP 401 " . ($r->{action} eq 'rate_limit' ? 'postponed' : 'failed') . " ($r->{msg}).");
+    }
+}
 unless ($hubs_resp->is_success) {
     LOGWARN("Hub list HTTP " . $hubs_resp->code . ": " . $hubs_resp->status_line);
     LOGEND; exit 0;
@@ -248,17 +290,6 @@ sub send_udp {
 }
 
 # -- Helpers --------------------------------------------------------------------
-sub read_token {
-    return undef unless -f TOKEN_FILE;
-    open(my $fh, '<', TOKEN_FILE) or return undef;
-    local $/; my $raw = <$fh>; close $fh;
-    my $d = eval { decode_json($raw) } // {};
-    my $t = $d->{eva_token}  // '';
-    my $e = $d->{expires_at} // 0;
-    LOGWARN("Token expired at " . localtime($e)) if $e && $e < time();
-    return $t || undef;
-}
-
 sub load_json {
     my ($f) = @_;
     return {} unless -f $f;

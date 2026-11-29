@@ -1,35 +1,43 @@
 #!/usr/bin/perl
 # Rituals2Lox  -  Token Manager
 #
-# Rituals EVA tokens expire after exactly 60 minutes.
-# Rate limit: max 5 authentication requests per hour.
-#
 # Strategy:
-#   - TOKEN_TTL = 3600s (60 min) - matches actual API token lifetime
-#   - REFRESH_MARGIN = 300s (5 min) - refresh when < 5 min remain
-#   - cron.30min runs "check" every 30 min
-#   - "check" calls the API only when token has < 5 min left
-#   - This means 1 API call per 60 min = 24 calls/day = well under 5/hour limit
+#   - cron.05min runs "check" every 5 minutes.
+#   - "check" refreshes the token when less than the refresh margin remains
+#     (default 30 min, setting "token_refresh_margin_min" in config.json,
+#     allowed 5..40). The token is renewed BEFORE it expires.
+#   - Token lifetime: the API accepts a token for about 60 min; the token itself
+#     is an opaque hex string, so expires_at = fetch time + 60 min.
+#   - RATE LIMIT: Rituals allows max 5 authentication requests per hour.
+#     A "check" run that finds a valid token does NOT call the API (it only
+#     reads token.json), so the cron interval does not count against the limit.
+#     Automatic logins are at least 15 min apart (RitualsToken::MIN_INTERVAL),
+#     i.e. max 4 per hour; with the default margin it is about 2 per hour.
+#   - The same refresh code (RitualsToken.pm, with a lock file) is used by the
+#     grabber as a fallback, so cron and grabber never refresh at the same time.
 #
 # Usage:
 #   token-manager.pl refresh   -  fetch new token unconditionally (use sparingly!)
-#   token-manager.pl check     -  fetch only if token expires within REFRESH_MARGIN
+#   token-manager.pl check     -  fetch only if token expires within the margin
 #   token-manager.pl status    -  print token status to log and stdout
 
 use strict;
 use warnings;
-use LWP::UserAgent;
-use HTTP::Request;
 use JSON;
+use FindBin qw($Bin);
+use lib $Bin;
 use LoxBerry::Log;
+use RitualsToken;
 
 use constant {
-    TOKEN_ENDPOINT => 'https://rituals.apiv2.sense-company.com/apiv2/account/token',
-    TOKEN_TTL      => 2700,  # 45 min - conservative TTL (API token lasts 60 min)
-    REFRESH_MARGIN => 300,   # refresh when < 5 min remain (safe buffer)
-    CREDS_FILE     => 'REPLACELBPDATADIR/credentials.json',
-    TOKEN_FILE     => 'REPLACELBPDATADIR/token.json',
-    TOKEN_TMP      => 'REPLACELBPDATADIR/token.json.tmp',
+    DEFAULT_MARGIN_MIN => 30,
+    MIN_MARGIN_MIN     => 5,
+    MAX_MARGIN_MIN     => 40,
+    CONFIG_FILE        => 'REPLACELBPDATADIR/config.json',
+    CREDS_FILE         => 'REPLACELBPDATADIR/credentials.json',
+    TOKEN_FILE         => 'REPLACELBPDATADIR/token.json',
+    LOCK_FILE          => 'REPLACELBPDATADIR/token.lock',
+    ATTEMPT_FILE       => 'REPLACELBPDATADIR/token.attempt',
 };
 
 my $log = LoxBerry::Log->new( name => 'token-manager', addtime => 1, loglevel => 6 );
@@ -49,116 +57,77 @@ else {
 
 sub do_refresh {
     LOGINF("Forcing token refresh (manual request).");
-    my $ok = fetch_and_store();
-    LOGEND; return $ok ? 0 : 1;
+    my $r = RitualsToken::refresh( _paths(), force => 1 );
+    report($r);
+    LOGEND; return $r->{ok} ? 0 : 1;
 }
 
 sub do_check {
-    LOGINF("Running at " . localtime(time()) . "  (cron.30min)");
-    if (-f TOKEN_FILE) {
-        my $d    = load_json(TOKEN_FILE);
-        unless ($d && $d->{eva_token}) {
-            LOGWARN("token.json exists but is empty or unreadable  -  forcing refresh.");
-            $d = {};
-        }
-        my $left = ($d->{expires_at} // 0) - time();
-        if ($left > REFRESH_MARGIN) {
-            my $exp_str = localtime($d->{expires_at});
-            LOGINF("Token valid for " . int($left/60) . " min  -  no refresh needed.");
-            LOGINF("Expires at: $exp_str  (expires_at=" . ($d->{expires_at}//0) . " now=" . time() . ")");
+    my $margin = margin_min();
+    LOGINF("Running at " . localtime(time()) . "  (cron.05min, refresh margin $margin min)");
+
+    my $st = RitualsToken::read_state(TOKEN_FILE);
+    if ($st->{token}) {
+        if ($st->{left} > $margin * 60) {
+            LOGINF("Token OK  -  valid for " . int($st->{left} / 60) . " min (until " . localtime($st->{expires_at})
+                   . "), no refresh needed.");
             LOGEND; return 0;
         }
-        if ($left > 0) {
-            LOGINF("Token expires in " . int($left/60) . " min  -  refreshing now.");
+        if ($st->{left} > 0) {
+            LOGINF("Token expires in " . int($st->{left} / 60) . " min (margin $margin min)  -  refreshing now.");
         } else {
-            LOGINF("Token expired " . int(-$left/60) . " min ago  -  refreshing now.");
+            LOGWARN("Token expired " . int(-$st->{left} / 60) . " min ago  -  refreshing now.");
         }
     } else {
-        LOGINF("No token file  -  fetching initial token.");
+        LOGINF("No token  -  fetching initial token.");
     }
-    my $ok = fetch_and_store();
-    LOGEND; return $ok ? 0 : 1;
+
+    my $r = RitualsToken::refresh( _paths(), min_left => $margin * 60 );
+    report($r);
+    LOGEND; return $r->{ok} ? 0 : 1;
 }
 
 sub do_status {
-    unless (-f TOKEN_FILE) {
+    my $st = RitualsToken::read_state(TOKEN_FILE);
+    unless ($st->{token}) {
         LOGWARN("No token file found.");
         print "NONE\n";
         LOGEND; return 1;
     }
-    my $d    = load_json(TOKEN_FILE);
-    my $left = ($d->{expires_at} // 0) - time();
-    my $min  = int($left / 60);
-    if ($left > 0) {
-        LOGINF("VALID  -  expires in ${min} min");
-        print "VALID\nexpires_in_min=$min\nfetched_at=" . ($d->{fetched_at}//0) . "\n";
+    my $min = int($st->{left} / 60);
+    if ($st->{left} > 0) {
+        LOGINF("VALID  -  expires in ${min} min  (fetched " . int($st->{age} / 60) . " min ago)");
+        print "VALID\nexpires_in_min=$min\nfetched_at=$st->{fetched_at}\n";
     } else {
-        LOGWARN("EXPIRED  -  " . int(-$left/60) . " min ago");
+        LOGWARN("EXPIRED  -  " . int(-$st->{left} / 60) . " min ago");
         print "EXPIRED\n";
     }
     LOGEND; return 0;
 }
 
-# -- Core: fetch token and write atomically ------------------------------------
+# -- Helpers -------------------------------------------------------------------
 
-sub fetch_and_store {
-    unless (-f CREDS_FILE) {
-        LOGERR("credentials.json not found. Configure email/password in the plugin UI.");
-        return 0;
-    }
-    my $creds = load_json(CREDS_FILE);
-    unless ($creds->{email} && $creds->{password}) {
-        LOGERR("credentials.json is missing email or password.");
-        return 0;
-    }
-
-    LOGINF("Calling Rituals API for new token.");
-    my $ua = LWP::UserAgent->new( agent => 'Rituals2Lox/0.1', timeout => 15 );
-    push @{ $ua->requests_redirectable }, 'POST';   # follow 307/308 redirects on POST
-
-    my $json_body = encode_json({ email => $creds->{email}, password => $creds->{password} });
-    my $req = HTTP::Request->new( POST => TOKEN_ENDPOINT );
-    $req->header( 'Content-Type' => 'application/json' );
-    $req->content( $json_body );
-
-    my $resp = $ua->request($req);
-
-    unless ($resp->is_success) {
-        LOGERR("Rituals API HTTP " . $resp->code . ": " . $resp->status_line);
-        LOGERR("Response body: " . substr($resp->decoded_content // '', 0, 200));
-        return 0;
-    }
-
-    my $body = eval { decode_json($resp->decoded_content) };
-    if ($@) { LOGERR("JSON parse error: $@"); return 0; }
-
-    my $token = $body->{success};
-    unless ($token) {
-        LOGERR("API response missing 'success' key. Got: " . $resp->decoded_content);
-        return 0;
-    }
-
-    my $now = time();
-    my $payload = encode_json({
-        eva_token  => $token,
-        fetched_at => $now,
-        expires_at => $now + TOKEN_TTL,
-    });
-
-    open(my $fh, '>', TOKEN_TMP) or do { LOGERR("Cannot write tmp: $!"); return 0; };
-    print $fh $payload;
-    close $fh;
-
-    rename(TOKEN_TMP, TOKEN_FILE) or do {
-        LOGERR("Atomic rename failed: $!"); unlink TOKEN_TMP; return 0;
-    };
-    chmod 0600, TOKEN_FILE;
-
-    LOGINF("Token stored. Valid for 45 min until " . localtime($now + TOKEN_TTL) . ".");
-    return 1;
+sub report {
+    my ($r) = @_;
+    if    ($r->{action} eq 'refreshed')    { LOGINF("Token refreshed  -  $r->{msg}"); }
+    elsif ($r->{action} eq 'still_fresh')  { LOGINF("Token OK  -  $r->{msg}, nothing to do (refreshed by another process)."); }
+    elsif ($r->{action} eq 'rate_limit')   { LOGWARN("Refresh postponed  -  $r->{msg}."); }
+    else                                   { LOGERR("Token refresh failed  -  $r->{msg}"); }
 }
 
-# -- Helpers -------------------------------------------------------------------
+sub margin_min {
+    my $cfg = load_json(CONFIG_FILE);
+    my $m = $cfg->{token_refresh_margin_min};
+    $m = DEFAULT_MARGIN_MIN unless defined $m && $m =~ /^\d+$/;
+    $m = MIN_MARGIN_MIN if $m < MIN_MARGIN_MIN;
+    $m = MAX_MARGIN_MIN if $m > MAX_MARGIN_MIN;
+    return $m;
+}
+
+sub _paths {
+    return ( token_file => TOKEN_FILE, creds_file => CREDS_FILE,
+             lock_file  => LOCK_FILE,  attempt_file => ATTEMPT_FILE );
+}
 
 sub load_json {
     my ($f) = @_;

@@ -14,7 +14,7 @@
 </ol>
 
 <h3>Token Management</h3>
-<p>The Rituals API issues short-lived tokens (~50 min). Rituals2Lox refreshes automatically every 45 minutes via cron. You can also click <strong>Refresh Token Now</strong> at any time. If a refresh fails (network outage etc.), the grabber logs a warning and skips that poll cycle - the next cron run will recover automatically.</p>
+<p>The Rituals API issues tokens that are valid for about 60 minutes and allows at most 5 logins per hour. The token manager runs every 5 minutes and renews the token when less than the refresh margin remains (setting <strong>Token refresh margin</strong>, default 30 minutes). If the token is about to expire or the API rejects it, the grabber renews it itself before polling. Automatic logins are always at least 15 minutes apart, so the limit is never reached. You can also click <strong>Refresh Token Now</strong> at any time.</p>
 
 <h3>UDP Virtual Input fields</h3>
 <table border="1" cellpadding="5" cellspacing="0">
